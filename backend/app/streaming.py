@@ -19,6 +19,7 @@ class ChatMessage(BaseModel):
 class ChatStreamRequest(BaseModel):
     messages: list[ChatMessage] = Field(..., min_length=1)
     model: str | None = None
+    system_prompt: str | None = Field(default=None, max_length=10_000)
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
@@ -26,7 +27,7 @@ def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def stream_mock_agent(prompt: str) -> AsyncIterator[str]:
+async def stream_mock_agent(prompt: str, system_prompt: str | None = None,) -> AsyncIterator[str]:
     """Zero-config local agent stream so the starter works immediately without API keys."""
     yield format_sse(
         "tool_call",
@@ -40,6 +41,7 @@ async def stream_mock_agent(prompt: str) -> AsyncIterator[str]:
 
     reply = (
         f"Echo agent ready. You asked: \"{prompt}\". "
+        f"{f'System prompt: {system_prompt}. ' if system_prompt else ''}"
         "Set LLM_API_KEY in backend/.env to connect any OpenAI-compatible model "
         "(OpenAI, OpenRouter, Ollama, vLLM, or Gemini)."
     )
@@ -54,12 +56,24 @@ async def stream_openai_compatible(
     messages: list[ChatMessage],
     settings: Settings,
     model_override: str | None = None,
+    system_prompt: str | None = None,
 ) -> AsyncIterator[str]:
     """Stream tokens from any OpenAI-compatible /chat/completions endpoint."""
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+    prepared_messages = [m.model_dump() for m in messages]
+
+    if system_prompt is not None:
+        prepared_messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+        )
+
     payload = {
         "model": model_override or settings.llm_model,
-        "messages": [m.model_dump() for m in messages],
+        "messages": prepared_messages,
         "stream": True,
     }
     headers = {
@@ -107,12 +121,12 @@ async def stream_agent_response(
             (m.content for m in reversed(request.messages) if m.role == "user"),
             request.messages[-1].content,
         )
-        async for chunk in stream_mock_agent(last_user):
+        async for chunk in stream_mock_agent(last_user, request.system_prompt,):
             yield chunk
         return
 
     try:
-        async for chunk in stream_openai_compatible(request.messages, settings, request.model):
+        async for chunk in stream_openai_compatible(request.messages, settings, request.model, request.system_prompt,):
             yield chunk
     except httpx.HTTPError as exc:
         yield format_sse("error", {"message": f"Provider request failed: {exc}"})

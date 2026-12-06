@@ -5,6 +5,7 @@ import pytest
 
 from app.config import Settings
 from app.main import create_app
+from app.streaming import ChatMessage, ChatStreamRequest
 
 
 @pytest.fixture
@@ -94,3 +95,123 @@ async def test_get_config_live_mode_hides_api_key() -> None:
     assert body == {"mode": "live", "model": "gpt-4o"}
     assert "llm_api_key" not in body
     assert secret_key not in res.text
+
+def test_system_prompt_is_optional() -> None:
+    request = ChatStreamRequest(
+        messages=[{"role": "user", "content": "Hello"}]
+    )
+    assert request.system_prompt is None
+
+
+def test_system_prompt_is_accepted() -> None:
+    request = ChatStreamRequest(
+        messages=[{"role": "user", "content": "Hello"}],
+        system_prompt="You are a Python tutor",
+    )
+    assert request.system_prompt == "You are a Python tutor"
+
+
+def test_system_prompt_max_length_validation() -> None:
+    with pytest.raises(ValueError):
+        ChatStreamRequest(
+            messages=[{"role": "user", "content": "Hello"}],
+            system_prompt="x" * 10_001,
+        )
+
+
+
+@pytest.mark.anyio
+async def test_chat_stream_mentions_system_prompt() -> None:
+    app = create_app(Settings())
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        res = await client.post(
+            "/api/chat/stream",
+            json={
+                "messages": [
+                    {"role": "user", "content": "Hello"}
+                ],
+                "system_prompt": "You are a Python tutor",
+            },
+        )
+
+    assert res.status_code == 200
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in res.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+    streamed_text = "".join(
+        event["text"]
+        for event in events
+        if "text" in event
+    )
+    assert "System prompt: You are a Python tutor." in streamed_text
+
+
+@pytest.mark.anyio
+async def test_system_prompt_prepended_without_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import streaming
+
+    captured: dict = {}
+
+    class MockResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def aiter_lines(self):
+            yield "data: [DONE]"
+
+    class MockClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def stream(self, method, url, **kwargs):
+            captured.update(kwargs["json"])
+            return MockResponse()
+
+    monkeypatch.setattr(streaming.httpx, "AsyncClient", MockClient)
+
+    messages = [
+        ChatMessage(role="user", content="Hello")
+    ]
+    original_messages = [message.model_dump() for message in messages]
+
+    settings = Settings(llm_api_key="test-key")
+
+    async for _ in streaming.stream_openai_compatible(
+        messages,
+        settings,
+        system_prompt="You are a helpful assistant",
+    ):
+        pass
+
+    assert captured["messages"][0] == {
+        "role": "system",
+        "content": "You are a helpful assistant",
+    }
+
+    assert captured["messages"][1] == {
+        "role": "user",
+        "content": "Hello",
+    }
+
+    assert [message.model_dump() for message in messages] == original_messages

@@ -5,12 +5,17 @@ import { useAgentStream } from "@/hooks/use-agent-stream";
 
 export default function HomePage() {
   const [input, setInput] = useState("");
-  const { messages, isStreaming, error, send, stop } = useAgentStream();
+  const { messages, isStreaming, error, send, stop, clear } = useAgentStream();
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!input.trim()) return;
     void send(input);
+    setInput("");
+  };
+
+  const onClear = () => {
+    clear();
     setInput("");
   };
 
@@ -52,6 +57,14 @@ export default function HomePage() {
         ) : (
           <button type="submit">Send</button>
         )}
+        <button
+          type="button"
+          className="clear"
+          onClick={onClear}
+          disabled={isStreaming || messages.length === 0}
+        >
+          Clear
+        </button>
       </form>
     </main>
   );

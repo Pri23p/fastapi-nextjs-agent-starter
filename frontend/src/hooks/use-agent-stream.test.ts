@@ -68,8 +68,11 @@ describe("parseSSEBlock", () => {
   });
 });
 
+const STORAGE_KEY = "fastapi-nextjs-agent-starter:messages:v1";
+
 describe("useAgentStream", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     vi.restoreAllMocks();
   });
 
@@ -176,5 +179,144 @@ describe("useAgentStream", () => {
 
     expect(result.current.error).toBeNull();
     expect(result.current.isStreaming).toBe(false);
+  });
+
+  it("hydrates valid persisted messages from localStorage and ignores malformed entries", () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        { id: "m1", role: "user", content: "Saved question" },
+        {
+          id: "m2",
+          role: "assistant",
+          content: "Saved answer",
+          tools: [{ id: "t1", name: "lookup", status: "done", output: "ok" }],
+        },
+        { id: "m3", role: "assistant", content: "" },
+        { id: "m4", role: "assistant", content: "Bad tools", tools: "not-an-array" },
+        {
+          id: "m5",
+          role: "assistant",
+          content: "Bad tool item",
+          tools: [{ id: "t2", name: "lookup", status: "invalid" }],
+        },
+        { id: 123, role: "invalid", content: null },
+      ]),
+    );
+
+    const { result } = renderHook(() => useAgentStream());
+
+    expect(result.current.messages).toEqual([
+      { id: "m1", role: "user", content: "Saved question" },
+      {
+        id: "m2",
+        role: "assistant",
+        content: "Saved answer",
+        tools: [{ id: "t1", name: "lookup", status: "done", output: "ok" }],
+      },
+    ]);
+  });
+
+  it("persists completed non-streaming messages and resets state + storage on clear()", async () => {
+    const stream = createSSEStream([
+      'event: token\ndata: {"text":"Persisted reply"}\n\n',
+      'event: done\ndata: {"mode":"mock"}\n\n',
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(stream, { status: 200 })));
+
+    const { result } = renderHook(() => useAgentStream());
+
+    await act(async () => {
+      await result.current.send("Keep me");
+    });
+
+    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
+    expect(stored).toHaveLength(2);
+    expect(stored[0]).toMatchObject({ role: "user", content: "Keep me" });
+    expect(stored[1]).toMatchObject({ role: "assistant", content: "Persisted reply" });
+
+    act(() => {
+      result.current.clear();
+    });
+
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.error).toBeNull();
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
+  });
+
+  it("does not persist messages while streaming is in progress", async () => {
+    let releaseRead: (() => void) | undefined;
+    const pendingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        return new Promise<void>((resolve) => {
+          releaseRead = () => {
+            controller.close();
+            resolve();
+          };
+        });
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(pendingStream, { status: 200 })),
+    );
+
+    const { result } = renderHook(() => useAgentStream());
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.send("In flight");
+    });
+
+    await waitFor(() => {
+      expect(result.current.isStreaming).toBe(true);
+    });
+
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
+
+    act(() => {
+      result.current.stop();
+    });
+    if (releaseRead) releaseRead();
+    await act(async () => {
+      await sendPromise;
+    });
+  });
+
+  it("omits empty-content assistant placeholders from localStorage after a failed stream", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    const { result } = renderHook(() => useAgentStream());
+
+    await act(async () => {
+      await result.current.send("Will fail");
+    });
+
+    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ role: "user", content: "Will fail" });
+  });
+
+  it("clears messages when another tab removes the storage key", () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([{ id: "m1", role: "user", content: "From tab 1" }]),
+    );
+
+    const { result } = renderHook(() => useAgentStream());
+    expect(result.current.messages).toHaveLength(1);
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: STORAGE_KEY,
+          newValue: null,
+        }),
+      );
+    });
+
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.error).toBeNull();
   });
 });

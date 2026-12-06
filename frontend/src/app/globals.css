@@ -90,6 +90,16 @@ button.stop {
   background: #dc2626;
 }
 
+button.clear {
+  background: transparent;
+  color: var(--muted);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .error {
   color: #f87171;
   font-size: 14px;

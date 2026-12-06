@@ -67,3 +67,30 @@ async def test_rate_limit_enforced_with_security_headers() -> None:
     assert limited.headers["x-content-type-options"] == "nosniff"
     assert limited.headers["x-frame-options"] == "DENY"
     assert limited.headers["referrer-policy"] == "no-referrer"
+
+@pytest.mark.anyio
+async def test_get_config_mock_mode_and_security_headers() -> None:
+    app = create_app(Settings(llm_api_key="", llm_model="gpt-4o-mini"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/api/config")
+    assert res.status_code == 200
+    assert res.json() == {"mode": "mock", "model": "gpt-4o-mini"}
+    assert "llm_api_key" not in res.text
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["x-frame-options"] == "DENY"
+    assert res.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.anyio
+async def test_get_config_live_mode_hides_api_key() -> None:
+    secret_key = "sk-test-secret-do-not-expose"
+    app = create_app(Settings(llm_api_key=secret_key, llm_model="gpt-4o"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/api/config")
+    assert res.status_code == 200
+    body = res.json()
+    assert body == {"mode": "live", "model": "gpt-4o"}
+    assert "llm_api_key" not in body
+    assert secret_key not in res.text

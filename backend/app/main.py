@@ -52,6 +52,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "mode": "live" if runtime.llm_api_key else "mock",
             "timestamp": datetime.now(UTC).isoformat(),
         }
+    
+    @app.get("/api/config")
+    async def config() -> dict[str, str]:
+        return {
+            "mode": "live" if runtime.llm_api_key else "mock",
+            "model": runtime.llm_model,
+        }
 
     @app.post("/api/chat/stream")
     async def chat_stream(payload: ChatStreamRequest) -> StreamingResponse:

@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -54,6 +55,34 @@ async def test_chat_stream_emits_typed_sse_events() -> None:
     assert "token" in names
     assert names[-1] == "done"
 
+@pytest.mark.anyio
+async def test_chat_stream_rejects_http_provider_with_real_api_key() -> None:
+    from app import streaming
+
+    settings = Settings(
+        llm_api_key="real-secret-key",
+        llm_base_url="http://localhost:11434/v1",
+    )
+    app = create_app(settings)
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("Upstream provider must not be called over HTTP")
+
+    with patch.object(streaming, "httpx") as mocked_httpx:
+        mocked_httpx.AsyncClient = fail_if_called
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            res = await client.post(
+                "/api/chat/stream",
+                json={"messages": [{"role": "user", "content": "hello"}]},
+            )
+
+    assert res.status_code == 200
+    assert "Provider URL must use HTTPS" in res.text
 
 @pytest.mark.anyio
 async def test_rate_limit_enforced_with_security_headers() -> None:

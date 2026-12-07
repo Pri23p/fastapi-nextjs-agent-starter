@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -27,7 +28,10 @@ def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def stream_mock_agent(prompt: str, system_prompt: str | None = None,) -> AsyncIterator[str]:
+async def stream_mock_agent(
+    prompt: str,
+    system_prompt: str | None = None,
+) -> AsyncIterator[str]:
     """Zero-config local agent stream so the starter works immediately without API keys."""
     yield format_sse(
         "tool_call",
@@ -59,7 +63,51 @@ async def stream_openai_compatible(
     system_prompt: str | None = None,
 ) -> AsyncIterator[str]:
     """Stream tokens from any OpenAI-compatible /chat/completions endpoint."""
-    url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+    base_url = settings.llm_base_url.rstrip("/")
+
+    try:
+        parsed_url = urlsplit(base_url)
+        hostname = parsed_url.hostname
+        _ = parsed_url.port  # raises ValueError if the port is invalid
+    except ValueError:
+        yield format_sse(
+            "error",
+            {"message": "Invalid provider URL configuration."},
+        )
+        return
+
+    is_ollama_marker = settings.llm_api_key.strip().lower() == "ollama"
+
+    local_ollama_hosts = {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "ollama",
+    }
+
+    is_credential_free_local_ollama = (
+        is_ollama_marker
+        and parsed_url.scheme == "http"
+        and hostname in local_ollama_hosts
+    )
+
+    if (
+        not hostname
+        or parsed_url.scheme not in {"http", "https"}
+        or parsed_url.query
+        or parsed_url.fragment
+        or (
+            parsed_url.scheme != "https"
+            and not is_credential_free_local_ollama
+        )
+    ):
+        yield format_sse(
+            "error",
+            {"message": "Provider URL must use HTTPS when sending API credentials."},
+        )
+        return
+
+    url = f"{base_url}/chat/completions"
     prepared_messages = [m.model_dump() for m in messages]
 
     if system_prompt is not None:
@@ -77,36 +125,39 @@ async def stream_openai_compatible(
         "stream": True,
     }
     headers = {
-        "Authorization": f"Bearer {settings.llm_api_key}",
+
         "Content-Type": "application/json",
     }
+
+    if not is_ollama_marker:
+        headers["Authorization"] = f"Bearer {settings.llm_api_key}"
 
     async with (
         httpx.AsyncClient(timeout=60.0) as client,
         client.stream("POST", url, json=payload, headers=headers) as response,
     ):
-            if response.status_code >= 400:
-                detail = (await response.aread()).decode("utf-8", errors="replace")[:300]
-                yield format_sse(
-                    "error",
-                    {"message": f"Upstream provider error ({response.status_code}): {detail}"},
-                )
-                return
+        if response.status_code >= 400:
+            detail = (await response.aread()).decode("utf-8", errors="replace")[:300]
+            yield format_sse(
+                "error",
+                {"message": f"Upstream provider error ({response.status_code}): {detail}"},
+            )
+            return
 
-            async for line in response.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                raw = line[6:].strip()
-                if raw == "[DONE]":
-                    yield format_sse("done", {"mode": "live"})
-                    return
-                try:
-                    chunk = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
-                if text := delta.get("content"):
-                    yield format_sse("token", {"text": text})
+        async for line in response.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            raw = line[6:].strip()
+            if raw == "[DONE]":
+                yield format_sse("done", {"mode": "live"})
+                return
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            if text := delta.get("content"):
+                yield format_sse("token", {"text": text})
 
     yield format_sse("done", {"mode": "live"})
 
@@ -121,12 +172,18 @@ async def stream_agent_response(
             (m.content for m in reversed(request.messages) if m.role == "user"),
             request.messages[-1].content,
         )
-        async for chunk in stream_mock_agent(last_user, request.system_prompt,):
+        async for chunk in stream_mock_agent(last_user, request.system_prompt):
             yield chunk
         return
 
     try:
-        async for chunk in stream_openai_compatible(request.messages, settings, request.model, request.system_prompt,):
+        async for chunk in stream_openai_compatible(
+            request.messages,
+            settings,
+            request.model,
+            request.system_prompt,
+        ):
             yield chunk
     except httpx.HTTPError as exc:
-        yield format_sse("error", {"message": f"Provider request failed: {exc}"})
+        yield format_sse("error", {"message": f"Provider request failed: {exc}"}
+    )

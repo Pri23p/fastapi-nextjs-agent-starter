@@ -233,3 +233,271 @@ async def test_unhandled_500_preserves_security_headers() -> None:
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["x-frame-options"] == "DENY"
     assert res.headers["referrer-policy"] == "no-referrer"
+
+
+
+@pytest.mark.anyio
+async def test_readiness_mock_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("Mock mode must not call upstream")
+
+    monkeypatch.setattr("app.main.AsyncClient", unexpected_call)
+
+    app = create_app(Settings())
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "mode": "mock"}
+
+
+@pytest.mark.anyio
+async def test_readiness_openai_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockResponse:
+        status_code = 200
+        is_success = True
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            assert url == "https://api.openai.com/v1/models"
+            assert headers["Authorization"] == "Bearer test-key"
+            return MockResponse()
+
+    monkeypatch.setattr("app.main.AsyncClient", MockClient)
+
+    app = create_app(Settings(llm_api_key="test-key"))
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "mode": "live"}
+
+
+@pytest.mark.anyio
+async def test_readiness_ollama_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockResponse:
+        status_code = 200
+        is_success = True
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            assert url == "http://localhost:11434/api/tags"
+            assert headers == {}
+            return MockResponse()
+
+    monkeypatch.setattr("app.main.AsyncClient", MockClient)
+
+    settings = Settings(
+        llm_api_key="ollama",
+        llm_base_url="http://localhost:11434/v1",
+        llm_model="llama3.2",
+    )
+
+    app = create_app(settings)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "mode": "live"}
+
+
+@pytest.mark.anyio
+async def test_readiness_provider_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockResponse:
+        status_code = 503
+        is_success = False
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            return MockResponse()
+
+    monkeypatch.setattr("app.main.AsyncClient", MockClient)
+
+    app = create_app(Settings(llm_api_key="test-key"))
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "reason": "provider_unavailable",
+    }
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_readiness_authentication_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    class MockResponse:
+        is_success = False
+
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            return MockResponse(status_code)
+
+    monkeypatch.setattr("app.main.AsyncClient", MockClient)
+
+    secret = "test-secret-key"
+    app = create_app(Settings(llm_api_key=secret))
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "reason": "provider_authentication_failed",
+    }
+    assert secret not in response.text
+
+@pytest.mark.anyio
+async def test_readiness_provider_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            raise httpx.ConnectError("Connection failed")
+
+    monkeypatch.setattr("app.main.AsyncClient", MockClient)
+
+    app = create_app(Settings(llm_api_key="test-key"))
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json()["reason"] == "provider_unreachable"
+    assert "test-key" not in response.text
+
+
+@pytest.mark.anyio
+async def test_readiness_invalid_provider_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("Invalid URL must not call upstream")
+
+    monkeypatch.setattr("app.main.AsyncClient", unexpected_call)
+
+    app = create_app(
+        Settings(
+            llm_api_key="test-key",
+            llm_base_url="ftp://invalid-provider.com",
+        )
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json()["reason"] == "invalid_provider_configuration"
+
+@pytest.mark.anyio
+async def test_health_does_not_call_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("Liveness must not call upstream")
+
+    monkeypatch.setattr("app.main.AsyncClient", unexpected_call)
+
+    app = create_app(Settings(llm_api_key="test-key"))
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"

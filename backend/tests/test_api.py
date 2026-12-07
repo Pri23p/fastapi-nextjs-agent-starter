@@ -215,3 +215,21 @@ async def test_system_prompt_prepended_without_mutation(
     }
 
     assert [message.model_dump() for message in messages] == original_messages
+
+
+@pytest.mark.anyio
+async def test_unhandled_500_preserves_security_headers() -> None:
+    app = create_app(Settings())
+
+    @app.get("/_test-boom")
+    async def _boom() -> None:
+        raise RuntimeError("boom")
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/_test-boom")
+
+    assert res.status_code == 500
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["x-frame-options"] == "DENY"
+    assert res.headers["referrer-policy"] == "no-referrer"
